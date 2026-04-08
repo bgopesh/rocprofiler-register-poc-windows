@@ -1,0 +1,264 @@
+================================================================================
+ROCProfiler-Register Windows POC - Architecture Diagram
+================================================================================
+
+COMPONENT OVERVIEW
+==================
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│                     test-rocprofiler-register-poc.exe                   │
+│                         (Test Application)                              │
+│                                                                         │
+│  1. Sets environment: ROCPROFILER_REGISTER_LIBRARY=mock-sdk.dll        │
+│  2. Calls hipInit()                                                     │
+│  3. Calls hipMalloc() to test interception                              │
+│  4. Verifies registration info                                          │
+└────────────────┬────────────────────────────────────────────────────────┘
+                 │
+                 │ Links to:
+                 │ - mock-hip-runtime.dll
+                 │ - mock-tool.dll
+                 │ - rocprofiler-register.dll
+                 │
+                 v
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       mock-hip-runtime.dll                              │
+│                        (Mock HIP Library)                               │
+│                                                                         │
+│  Exports:                                                               │
+│  - hipInit()                                                            │
+│  - hipMalloc()                                                          │
+│  - hipMemcpy()                                                          │
+│  - hipFree()                                                            │
+│  - rocprofiler_register_import_hip()  [auto-generated]                  │
+│                                                                         │
+│  Internal:                                                              │
+│  - original_table (unmodified dispatch table)                           │
+│  - profiler_table (modifiable by profiler)                              │
+└────────────────┬────────────────────────────────────────────────────────┘
+                 │
+                 │ On hipInit(), calls:
+                 │ rocprofiler_register_library_api_table(
+                 │     "hip",
+                 │     &rocprofiler_register_import_hip,
+                 │     60400,  // version 6.4.0
+                 │     &profiler_table_ptr,
+                 │     1,
+                 │     &lib_id)
+                 │
+                 v
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    rocprofiler-register.dll                             │
+│                   (Registration Coordinator)                            │
+│                                                                         │
+│  Step 1: Check for profiler tools                                      │
+│    - Scans process for "rocprofiler_configure" symbol                  │
+│    - Finds it in mock-tool.dll (already loaded)                        │
+│                                                                         │
+│  Step 2: Load rocprofiler SDK                                           │
+│    - Reads ROCPROFILER_REGISTER_LIBRARY env var                        │
+│    - LoadLibraryA("mock-sdk.dll")                                       │
+│                                                                         │
+│  Step 3: Find SDK function                                              │
+│    - GetProcAddress("rocprofiler_set_api_table")                        │
+│                                                                         │
+│  Step 4: Call SDK with dispatch table                                   │
+│    - rocprofiler_set_api_table("hip", 60400, 1, &tables, 1)             │
+└────────────────┬──────────────┬─────────────────────────────────────────┘
+                 │              │
+     ┌───────────┘              └───────────┐
+     │                                      │
+     │ Checks for symbol                    │ Loads dynamically
+     v                                      v
+┌─────────────────────────┐    ┌──────────────────────────────────────────┐
+│    mock-tool.dll        │    │         mock-sdk.dll                     │
+│   (Profiler Tool)       │    │      (Mock rocprofiler-sdk)              │
+│                         │    │                                          │
+│  Exports:               │    │  Exports:                                │
+│  - rocprofiler_configure│    │  - rocprofiler_set_api_table()           │
+│                         │    │                                          │
+│  Purpose:               │    │  Receives:                               │
+│  - Signals that a       │    │  - Library name: "hip"                   │
+│    profiler tool is     │    │  - Version: 60400                        │
+│    loaded               │    │  - Dispatch table pointer                │
+│  - Triggers SDK loading │    │                                          │
+│                         │    │  Actions:                                │
+│                         │    │  1. Prints "SUCCESS: Received ..."       │
+│                         │    │  2. Wraps function pointers:             │
+│                         │    │     original_hipMalloc = table->hipMalloc│
+│                         │    │     table->hipMalloc = wrapped_hipMalloc │
+│                         │    │  3. Returns success                      │
+└─────────────────────────┘    └──────────────────────────────────────────┘
+
+
+REGISTRATION SEQUENCE DIAGRAM
+==============================
+
+Application          Mock HIP           rocprofiler-     Mock Tool    Mock SDK
+                                         register
+    |                   |                    |               |            |
+    |-- hipInit() ----->|                    |               |            |
+    |                   |                    |               |            |
+    |              [initialize]              |               |            |
+    |                   |                    |               |            |
+    |    rocprofiler_register_library_api_table()            |            |
+    |                   |------------------->|               |            |
+    |                   |                    |               |            |
+    |                   |          [Search for rocprofiler_configure]     |
+    |                   |                    |               |            |
+    |                   |                    |-- dlsym() --->|            |
+    |                   |                    |<-- found -----|            |
+    |                   |                    |               |            |
+    |                   |          [Call rocprofiler_configure]           |
+    |                   |                    |-- call ------>|            |
+    |                   |                    |<-- return ----|            |
+    |                   |                    |               |            |
+    |                   |          [Load SDK from env var]   |            |
+    |                   |                    |               |            |
+    |                   |          LoadLibrary("mock-sdk.dll")            |
+    |                   |                    |----------------------------->
+    |                   |                    |               |        [load]
+    |                   |                    |               |            |
+    |                   |          GetProcAddress("rocprofiler_set_api_table")
+    |                   |                    |----------------------------->
+    |                   |                    |<-------------found----------|
+    |                   |                    |               |            |
+    |                   |          [Call SDK with dispatch table]         |
+    |                   |                    |               |            |
+    |     rocprofiler_set_api_table("hip", 60400, tables, ...)            |
+    |                   |                    |----------------------------->
+    |                   |                    |               |    [receive]
+    |                   |                    |               |    [wrap fn]
+    |                   |                    |<-------------success--------|
+    |                   |                    |               |            |
+    |                   |<----success--------|               |            |
+    |                   |                    |               |            |
+    |<-- hipInit OK ----|                    |               |            |
+    |                   |                    |               |            |
+    |                   |                    |               |            |
+    |-- hipMalloc() --->|                    |               |            |
+    |                   |                    |               |            |
+    |         [call profiler_table.hipMalloc]               |            |
+    |                   |                    |               |            |
+    |                   |         (pointer was replaced by SDK)           |
+    |                   |---------------------------------------------------->
+    |                   |                    |               | [wrapped_hipMalloc]
+    |                   |                    |               |    |       |
+    |                   |                    |               | [print msg]|
+    |                   |                    |               |    |       |
+    |                   |                    |               | call original
+    |                   |<-------------------------------------------------|
+    |         [original mock implementation]                |            |
+    |                   |                    |               |            |
+    |<-- return --------|                    |               |            |
+    |                   |                    |               |            |
+
+
+DATA FLOW: DISPATCH TABLE MODIFICATION
+=======================================
+
+Original Dispatch Table (in mock-hip-runtime.dll):
+┌─────────────────────────────────────────┐
+│ HipDispatchTable original_table         │
+│ ┌─────────────────────────────────────┐ │
+│ │ size = 32                           │ │
+│ │ hipMalloc  = &mock_hipMalloc_impl   │ │
+│ │ hipMemcpy  = &mock_hipMemcpy_impl   │ │
+│ │ hipFree    = &mock_hipFree_impl     │ │
+│ └─────────────────────────────────────┘ │
+└─────────────────────────────────────────┘
+                    │
+                    │ Copy
+                    v
+Profiler Dispatch Table (modifiable):
+┌─────────────────────────────────────────┐
+│ HipDispatchTable profiler_table         │
+│ ┌─────────────────────────────────────┐ │
+│ │ size = 32                           │ │
+│ │ hipMalloc  = &mock_hipMalloc_impl ──┼─┼─> Passed to rocprofiler-register
+│ │ hipMemcpy  = &mock_hipMemcpy_impl   │ │   as void**
+│ │ hipFree    = &mock_hipFree_impl     │ │
+│ └─────────────────────────────────────┘ │
+└─────────────────────────────────────────┘
+                    │
+                    │ SDK modifies
+                    v
+After SDK Wrapping:
+┌─────────────────────────────────────────┐
+│ HipDispatchTable profiler_table         │
+│ ┌─────────────────────────────────────┐ │
+│ │ size = 32                           │ │
+│ │ hipMalloc  = &wrapped_hipMalloc ────┼─┼─> Now points to SDK wrapper!
+│ │ hipMemcpy  = &mock_hipMemcpy_impl   │ │
+│ │ hipFree    = &mock_hipFree_impl     │ │
+│ └─────────────────────────────────────┘ │
+└─────────────────────────────────────────┘
+
+SDK stores original:
+┌─────────────────────────────────────────┐
+│ In mock-sdk.dll:                        │
+│   original_hipMalloc = &mock_hipMalloc  │ <─ Saved before wrapping
+│                                         │
+│ wrapped_hipMalloc():                    │
+│   1. Print interception message        │
+│   2. Call original_hipMalloc()          │ ─> Calls actual implementation
+│   3. Return result                      │
+└─────────────────────────────────────────┘
+
+
+ENVIRONMENT VARIABLES
+=====================
+
+ROCPROFILER_REGISTER_LIBRARY=mock-sdk.dll
+    → Tells rocprofiler-register.dll which SDK to load
+
+ROCPROFILER_REGISTER_VERBOSE=3
+    → Controls logging verbosity (0-5)
+
+
+FILE DEPENDENCIES
+=================
+
+test-rocprofiler-register-poc.exe
+├── Imports mock-hip-runtime.dll
+│   └── Imports rocprofiler-register.dll
+├── Imports mock-tool.dll (for rocprofiler_configure symbol)
+└── Imports rocprofiler-register.dll
+    └── Dynamically loads mock-sdk.dll (via env var)
+
+
+SUCCESS VALIDATION
+==================
+
+The POC succeeds when:
+
+✓ Mock HIP calls rocprofiler_register_library_api_table()
+✓ rocprofiler-register finds mock-tool's rocprofiler_configure symbol
+✓ rocprofiler-register loads mock-sdk.dll
+✓ rocprofiler-register finds rocprofiler_set_api_table in mock-sdk
+✓ Mock SDK receives the HIP dispatch table
+✓ Mock SDK prints "SUCCESS: Received hip dispatch table"
+✓ Mock SDK wraps hipMalloc function pointer
+✓ Application calls hipMalloc and wrapper is invoked
+✓ rocprofiler_register_iterate_registration_info shows "hip" registered
+
+Expected console output proves all components work together correctly.
+
+
+KEY WINDOWS API USAGE
+======================
+
+In rocprofiler-register.dll (already implemented):
+    LoadLibraryA("mock-sdk.dll")     - Load SDK dynamically
+    GetProcAddress(...)               - Find rocprofiler_set_api_table
+    GetModuleHandle(NULL)             - Get main process handle
+    EnumProcessModules(...)           - Enumerate loaded modules
+    GetProcAddress(module, "rocprofiler_configure")  - Find tool symbol
+
+In test application:
+    _putenv_s("ROCPROFILER_REGISTER_LIBRARY", "mock-sdk.dll")
+
+All DLLs use:
+    __declspec(dllexport)             - Export symbols on Windows
+
+================================================================================
